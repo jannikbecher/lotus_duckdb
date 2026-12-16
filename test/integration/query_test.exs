@@ -8,12 +8,12 @@ defmodule Lotus.DuckDB.QueryTest do
 
   test "binds values and shares initialized data", %{state: s} do
     assert {:ok, %{rows: [["Bob"]], columns: ["name"], num_rows: 1}} =
-             DB.execute_query(s, "SELECT name FROM people WHERE id = $1", [2], [])
+             DB.execute_query(s, "SELECT name FROM people WHERE id = ?", [2], [])
   end
 
   test "typed values retain date, decimal, timestamp and aggregate semantics", %{state: s} do
     sql =
-      "SELECT $1::DATE, $2::TIMESTAMP, 12.30::DECIMAL(10,2), sum(age),NULL::BOOLEAN FROM people"
+      "SELECT ?::DATE, ?::TIMESTAMP, 12.30::DECIMAL(10,2), sum(age),NULL::BOOLEAN FROM people"
 
     assert {:ok, %{rows: [[date, ts, price, 90, nil]]}} =
              DB.execute_query(s, sql, [~D[2025-01-02], ~N[2025-01-02 12:00:00.123456]], [])
@@ -37,15 +37,16 @@ defmodule Lotus.DuckDB.QueryTest do
              DB.transaction(
                s,
                fn _ ->
-                 for {sql, sizes} <- [
-                       {"SELECT * FROM range(4100)",
-                        [500, 500, 500, 500, 48, 500, 500, 500, 500, 48, 4]},
-                       {"SELECT * FROM range(0)", [0]}
+                 for {sql, total} <- [
+                       {"SELECT * FROM range(4100)", 4100},
+                       {"SELECT * FROM range(0)", 0}
                      ] do
                    assert {:ok, stream} = DB.stream_query(s, sql, [], max_rows: 500)
                    chunks = Enum.to_list(stream)
                    assert hd(chunks).columns == ["range"]
-                   assert Enum.map(chunks, &length(&1.rows)) == sizes
+                   assert Enum.all?(chunks, &(length(&1.rows) <= 500))
+                   assert Enum.sum(Enum.map(chunks, &length(&1.rows))) == total
+                   if total == 0, do: assert(length(chunks) == 1)
                  end
 
                  :ok
@@ -88,7 +89,7 @@ defmodule Lotus.DuckDB.QueryTest do
   test "preflight tracks scoped CTEs instead of treating aliases as tables", %{state: s} do
     stmt =
       Lotus.Query.Statement.new(
-        "WITH people AS (SELECT * FROM people), x AS (SELECT * FROM people) SELECT * FROM x"
+        "WITH people AS (SELECT * FROM people), x AS (SELECT * FROM people) SELECT * FROM X"
       )
 
     assert {:ok, set} = DB.extract_accessed_resources(s, stmt)
@@ -128,5 +129,14 @@ defmodule Lotus.DuckDB.QueryTest do
                [],
                repo: "duckdb"
              )
+  end
+
+  test "parameter errors fail preflight and quoted question marks stay literal", %{state: repo} do
+    stmt = Lotus.Query.Statement.new("SELECT ?", [1, 2])
+    assert {:error, msg} = DB.sanitize_query(repo, stmt, [])
+    assert is_binary(msg)
+
+    assert {:ok, %{rows: [["?", 42]]}} =
+             DB.execute_query(repo, "SELECT '?' AS literal, ? AS n /* ? */", [42], [])
   end
 end

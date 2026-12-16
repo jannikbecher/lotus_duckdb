@@ -6,10 +6,16 @@ defmodule Lotus.DuckDB.MixProject do
       app: :lotus_duckdb,
       name: "Lotus DuckDB",
       version: "0.1.0",
-      elixir: "~> 1.18",
+      elixir: "~> 1.19",
       start_permanent: Mix.env() == :prod,
-      deps: [{:lotus, "~> 2.0.0"}, {:duckdbex, "~> 0.7.1"}],
-      description: "Native DuckDB source adapter for Lotus"
+      elixirc_paths: if(Mix.env() == :test, do: ["lib", "test/support"], else: ["lib"]),
+      deps: [
+        {:lotus, "~> 2.0.0"},
+        {:quackdb, "~> 0.7.0"},
+        {:ecto_sql, "~> 3.15"},
+        {:db_connection, "~> 2.10"}
+      ],
+      description: "DuckDB source adapter for Lotus using QuackDB and Ecto"
     ]
   end
 

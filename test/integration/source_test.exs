@@ -7,11 +7,11 @@ defmodule Lotus.DuckDB.SourceTest do
     %{state: Lotus.Source.get_source!("duckdb").state}
   end
 
-  test "Lotus resolves and runs the native source" do
+  test "Lotus resolves and runs the QuackDB repo" do
     assert {:ok, %{rows: [["Alice"]]}} =
-             Lotus.run_statement("SELECT name FROM people WHERE id=$1", [1], repo: "duckdb")
+             Lotus.run_statement("SELECT name FROM people WHERE id=?", [1], repo: "duckdb")
 
-    refute Lotus.cancellable?("duckdb")
+    assert Lotus.cancellable?("duckdb")
   end
 
   test "schemas, views, keys, defaults and nullability", %{state: s} do
@@ -58,7 +58,7 @@ defmodule Lotus.DuckDB.SourceTest do
           "SELECT * FROM 'https://example.invalid/a.parquet'",
           "SELECT * FROM query('SELECT 1')",
           "SELECT nextval('x')",
-          "SELECT * FROM read_csv_auto($1)"
+          "SELECT * FROM read_csv_auto(?)"
         ] do
       assert {:error, _} = DB.execute_query(s, sql, [], read_only: false)
     end
@@ -92,7 +92,7 @@ defmodule Lotus.DuckDB.SourceTest do
               send(parent, {:ready, self()})
 
               receive do
-                :run -> DB.execute_query(s, "SELECT id FROM people WHERE id=$1", [i], [])
+                :run -> DB.execute_query(s, "SELECT id FROM people WHERE id=?", [i], [])
               end
             end,
             []
@@ -117,31 +117,96 @@ defmodule Lotus.DuckDB.SourceTest do
   test "persistent Parquet view needs the exact file grant", %{tmp_dir: dir} do
     file = Path.join(dir, "data.parquet")
     path = Path.join(dir, "report.duckdb")
-    {:ok, db} = Duckdbex.open(path)
-    {:ok, c} = Duckdbex.connection(db)
+    alias Lotus.DuckDB.Test.FileRepo
 
-    for sql <- [
-          "COPY (SELECT 42 AS n) TO '#{file}' (FORMAT PARQUET)",
-          "CREATE VIEW report AS SELECT * FROM read_parquet('#{file}')"
-        ] do
-      {:ok, r} = Duckdbex.query(c, sql)
-      Duckdbex.release(r)
-    end
+    sql =
+      "COPY (SELECT 42 AS n) TO '#{file}' (FORMAT PARQUET); CREATE VIEW report AS SELECT * FROM read_parquet('#{file}')"
 
-    Duckdbex.release(c)
-    Duckdbex.release(db)
+    {_, 0} =
+      System.cmd(QuackDB.Binary.path!(), ["-init", "/dev/null", path, "-c", sql],
+        stderr_to_stdout: true
+      )
 
     for paths <- [[], [file]] do
-      s = DB.wrap("file", %{database: path, allowed_paths: paths}).state
-      assert :ok = DB.health_check(s)
-      start_supervised!({Lotus.DuckDB.Database, s})
-      result = DB.execute_query(s, "SELECT * FROM report", [], [])
+      start_supervised!({Lotus.DuckDB, repo: FileRepo, database: path, allowed_paths: paths})
+      assert :ok = DB.health_check(FileRepo)
+      result = DB.execute_query(FileRepo, "SELECT * FROM report", [], [])
 
-      if paths == [],
-        do: assert({:error, _} = result),
-        else: assert({:ok, %{rows: [[42]]}} = result)
+      if paths == [] do
+        assert {:error, message} = result
+        assert message =~ "disabled"
+      else
+        assert {:ok, %{rows: [[42]]}} = result
+        assert {:ok, [{"main", "report"}]} = DB.list_tables(FileRepo, [], include_views: true)
+      end
 
-      assert :ok = stop_supervised(Lotus.DuckDB.Database)
+      assert :ok = stop_supervised(FileRepo)
     end
+  end
+
+  test "Lotus cancels a running query and the pool stays usable" do
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        Lotus.run_statement("SELECT sum(sqrt(i)) FROM range(1000000000) t(i)", [],
+          repo: "duckdb",
+          on_cancel_token: &send(parent, {:token, &1}),
+          timeout: 10000
+        )
+      end)
+
+    assert_receive {:token, token}, 3000
+    Process.sleep(100)
+    assert :ok = Lotus.cancel(token)
+    assert {:error, "The query was cancelled."} = Task.await(task, 3000)
+    assert {:ok, %{rows: [[1]]}} = Lotus.run_statement("SELECT 1", [], repo: "duckdb")
+  end
+
+  test "DuckDB itself rejects writes on a checked out transaction", %{state: repo} do
+    assert {:ok, {:error, error}} =
+             DB.transaction(
+               repo,
+               fn _ ->
+                 QuackDB.query(
+                   Lotus.DuckDB.Database.current(repo),
+                   "INSERT INTO people VALUES (4,'Eve',21)"
+                 )
+               end,
+               read_only: false
+             )
+
+    assert Exception.message(error) =~ "read-only"
+    assert {:ok, %{rows: [[3]]}} = DB.execute_query(repo, "SELECT count(*) FROM people", [], [])
+  end
+
+  test "the server blocks files, remote URLs, and changes to locked settings", %{state: repo} do
+    for target <- [Path.expand("mix.exs"), "https://example.invalid/a.parquet"] do
+      assert {:error, e} = repo.query("SELECT * FROM read_text(?)", [target])
+      assert Exception.message(e) =~ "disabled"
+    end
+
+    assert {:error, error} = repo.query("SET enable_external_access=true")
+    assert Exception.message(error) =~ "locked"
+  end
+
+  test "Lotus streams a projected query in bounded chunks" do
+    adapter = Lotus.Source.get_source!("duckdb")
+
+    assert {:ok, [[[1], [2]], [[3]]]} =
+             Lotus.Runner.stream(
+               adapter,
+               Statement.new("SELECT id FROM people ORDER BY id"),
+               [chunk_size: 2],
+               fn chunks -> Enum.map(chunks, & &1.rows) end
+             )
+  end
+
+  test "reports catalog estimates and only claims QuackDB repositories", %{state: repo} do
+    assert DB.can_handle?(repo)
+    refute DB.can_handle?(String)
+    assert {:ok, %{{"main", "people"} => 3}} = DB.table_row_estimates(repo, ["main"])
+    assert {:error, _} = DB.cancel_handle(repo)
+    assert {:error, _} = DB.cancel(repo, {"http://example.invalid", "id"})
   end
 end
